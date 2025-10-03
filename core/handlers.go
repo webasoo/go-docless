@@ -160,6 +160,7 @@ func analyzeHandlersInFile(filePath string, routes []RouteInfo, registry *TypeRe
 
 		populateFromDoc(fn.Doc, &info)
 		populateFromBody(fn.Body, &info, registry)
+		ensurePathParameters(&info, route)
 
 		// Ensure OutputType mirrors the default success response if defined.
 		if info.OutputType == "" {
@@ -237,6 +238,7 @@ func analyzeHandlersInPackage(importPath, dir string, routes []RouteInfo, regist
 
 				populateFromDoc(fn.Doc, &info)
 				populateFromBody(fn.Body, &info, registry)
+				ensurePathParameters(&info, route)
 
 				if info.OutputType == "" {
 					if success, ok := info.Responses["200"]; ok {
@@ -250,6 +252,77 @@ func analyzeHandlersInPackage(importPath, dir string, routes []RouteInfo, regist
 	}
 
 	return handlerInfos, nil
+}
+
+func ensurePathParameters(info *HandlerInfo, route RouteInfo) {
+	if info == nil {
+		return
+	}
+	params := extractPathParams(route.Path)
+	if len(params) == 0 {
+		return
+	}
+	existing := make(map[string]struct{})
+	for _, p := range info.Params {
+		if strings.EqualFold(p.In, "path") {
+			existing[strings.ToLower(p.Name)] = struct{}{}
+		}
+	}
+	for _, name := range params {
+		key := strings.ToLower(name)
+		if _, ok := existing[key]; ok {
+			continue
+		}
+		info.Params = append(info.Params, Parameter{
+			Name:     name,
+			In:       "path",
+			Required: true,
+			Type:     "string",
+		})
+		existing[key] = struct{}{}
+	}
+}
+
+func extractPathParams(routePath string) []string {
+	routePath = strings.TrimSpace(routePath)
+	if routePath == "" {
+		return nil
+	}
+	segments := strings.Split(routePath, "/")
+	var params []string
+	seen := make(map[string]struct{})
+	for _, segment := range segments {
+		segment = strings.TrimSpace(segment)
+		if segment == "" {
+			continue
+		}
+		if strings.HasPrefix(segment, ":") {
+			name := strings.TrimPrefix(segment, ":")
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			if _, ok := seen[strings.ToLower(name)]; ok {
+				continue
+			}
+			seen[strings.ToLower(name)] = struct{}{}
+			params = append(params, name)
+			continue
+		}
+		if strings.HasPrefix(segment, "*") {
+			name := strings.TrimPrefix(segment, "*")
+			name = strings.TrimSpace(name)
+			if name == "" {
+				name = "wildcard"
+			}
+			if _, ok := seen[strings.ToLower(name)]; ok {
+				continue
+			}
+			seen[strings.ToLower(name)] = struct{}{}
+			params = append(params, name)
+		}
+	}
+	return params
 }
 
 func modulePathFromRoot(root string) (string, error) {
