@@ -1,0 +1,30 @@
+package main
+
+import (
+	"log"
+
+	"github.com/gofiber/fiber/v2"
+
+	"github.com/webasoo/go-docless/core"
+	sampleapp "github.com/webasoo/go-docless/examples/sampleapp"
+	fiberswagger "github.com/webasoo/go-docless/fiber-swagger"
+)
+
+func main() {
+	if _, _, err := core.GenerateAndSaveOpenAPI(); err != nil {
+		log.Fatalf("build spec: %v", err)
+	}
+
+	app := fiber.New()
+	sampleapp.Register(app)
+	if err := fiberswagger.Register(app); err != nil {
+		log.Fatalf("register swagger: %v", err)
+	}
+
+	log.Println("Fiber app running at http://localhost:8080")
+	log.Println("Swagger UI available at http://localhost:8080/swagger/")
+
+	if err := app.Listen(":8080"); err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+}

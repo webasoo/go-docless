@@ -1,0 +1,781 @@
+package core
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// HandlerInfo captures the relevant metadata needed to describe a handler in OpenAPI output.
+type HandlerInfo struct {
+	ID               string
+	Name             string
+	Package          string
+	File             string
+	Summary          string
+	Description      string
+	Notes            []string
+	Tags             []string
+	Consumes         []string
+	Produces         []string
+	InputType        string
+	OutputType       string
+	Responses        map[string]string // HTTP status -> type name (best effort)
+	Params           []Parameter
+	BodyRequired     bool
+	BodyDefined      bool
+	FormParams       []Parameter
+	ResponseSchemas  map[string]Schema
+	NeededComponents []string
+}
+
+// Parameter captures non-body inputs declared via annotations.
+type Parameter struct {
+	Name        string
+	In          string
+	Type        string
+	Required    bool
+	Description string
+}
+
+// BuildHandlerIndex groups routes by file and extracts handler metadata.
+func BuildHandlerIndex(routes []RouteInfo, workspaceRoot string) (map[string]HandlerInfo, *TypeRegistry, error) {
+	byFile := make(map[string][]RouteInfo)
+	for _, r := range routes {
+		if r.HandlerID == "" || r.HandlerName == "" {
+			continue
+		}
+		byFile[r.File] = append(byFile[r.File], r)
+	}
+
+	result := make(map[string]HandlerInfo)
+	registry := NewTypeRegistry()
+	if workspaceRoot != "" {
+		if err := registry.IndexWorkspace(workspaceRoot); err != nil {
+			return nil, nil, err
+		}
+	}
+	for file, items := range byFile {
+		infos, err := analyzeHandlersInFile(file, items, registry)
+		if err != nil {
+			return nil, nil, err
+		}
+		for id, info := range infos {
+			result[id] = info
+		}
+	}
+	return result, registry, nil
+}
+
+func analyzeHandlersInFile(filePath string, routes []RouteInfo, registry *TypeRegistry) (map[string]HandlerInfo, error) {
+	fset := token.NewFileSet()
+	// Parse comments to leverage swagger-like annotations.
+	node, err := parser.ParseFile(fset, filePath, nil, parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+
+	if registry != nil {
+		for _, decl := range node.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				ts, ok := spec.(*ast.TypeSpec)
+				if !ok {
+					continue
+				}
+				registry.Add(node.Name.Name, filePath, ts)
+			}
+		}
+	}
+
+	needed := make(map[string]RouteInfo)
+	for _, r := range routes {
+		needed[r.HandlerName] = r
+	}
+
+	handlerInfos := make(map[string]HandlerInfo)
+
+	for _, decl := range node.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name == nil {
+			continue
+		}
+		route, ok := needed[fn.Name.Name]
+		if !ok {
+			continue
+		}
+
+		info := HandlerInfo{
+			ID:        route.HandlerID,
+			Name:      fn.Name.Name,
+			Package:   node.Name.Name,
+			File:      filePath,
+			Responses: make(map[string]string),
+		}
+
+		populateFromDoc(fn.Doc, &info)
+		populateFromBody(fn.Body, &info, registry)
+
+		// Ensure OutputType mirrors the default success response if defined.
+		if info.OutputType == "" {
+			if success, ok := info.Responses["200"]; ok {
+				info.OutputType = success
+			}
+		}
+
+		handlerInfos[route.HandlerID] = info
+	}
+
+	return handlerInfos, nil
+}
+
+func populateFromDoc(doc *ast.CommentGroup, info *HandlerInfo) {
+	if doc == nil {
+		return
+	}
+
+	for _, comment := range doc.List {
+		line := strings.TrimSpace(strings.TrimPrefix(comment.Text, "//"))
+		line = strings.TrimSpace(strings.TrimPrefix(line, "/*"))
+		line = strings.TrimSpace(strings.TrimSuffix(line, "*/"))
+		if line == "" {
+			continue
+		}
+
+		if !strings.HasPrefix(line, "@") {
+			// Treat plain comment lines as description if no explicit description was found.
+			if info.Description == "" {
+				info.Description = line
+			} else {
+				info.Description += " " + line
+			}
+			info.Notes = append(info.Notes, line)
+			continue
+		}
+
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+
+		tag := fields[0]
+		rest := strings.TrimSpace(strings.TrimPrefix(line, tag))
+		switch tag {
+		case "@Summary":
+			info.Summary = strings.TrimSpace(rest)
+		case "@Description":
+			info.Description = strings.TrimSpace(rest)
+		case "@Tags":
+			tags := splitCSV(rest)
+			info.Tags = appendUnique(info.Tags, tags...)
+		case "@Accept":
+			info.Consumes = appendUnique(info.Consumes, splitCSV(rest)...)
+		case "@Produce":
+			info.Produces = appendUnique(info.Produces, splitCSV(rest)...)
+		case "@Param":
+			parseParamAnnotation(rest, info)
+		case "@Success", "@Failure":
+			parseResponseAnnotation(fields, info)
+		}
+	}
+}
+
+func populateFromBody(body *ast.BlockStmt, info *HandlerInfo, registry *TypeRegistry) {
+	if body == nil {
+		return
+	}
+
+	varTypes := make(map[string]string)
+	for _, param := range info.Params {
+		if param.Name != "" && param.Type != "" {
+			varTypes[param.Name] = param.Type
+		}
+	}
+	for _, param := range info.FormParams {
+		if param.Name != "" && param.Type != "" {
+			varTypes[param.Name] = param.Type
+		}
+	}
+
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.DeclStmt:
+			decl, ok := node.Decl.(*ast.GenDecl)
+			if !ok || decl.Tok != token.VAR {
+				return true
+			}
+			for _, spec := range decl.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				var typeStr string
+				if vs.Type != nil {
+					typeStr = exprToString(vs.Type)
+				}
+				for i, name := range vs.Names {
+					if name == nil {
+						continue
+					}
+					if typeStr == "" && i < len(vs.Values) {
+						typeStr = inferTypeFromExpr(vs.Values[i], registry)
+					}
+					if typeStr != "" {
+						varTypes[name.Name] = typeStr
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			if node.Tok != token.DEFINE {
+				return true
+			}
+			if len(node.Rhs) == 1 {
+				if call, ok := node.Rhs[0].(*ast.CallExpr); ok {
+					results := lookupFunctionReturnTypes(registry, call, len(node.Lhs))
+					for i, lhs := range node.Lhs {
+						ident, ok := lhs.(*ast.Ident)
+						if !ok || ident.Name == "_" {
+							continue
+						}
+						var typ string
+						if len(results) > i {
+							typ = results[i]
+						}
+						if typ == "" {
+							typ = inferTypeFromExpr(call, registry)
+						}
+						if typ != "" {
+							varTypes[ident.Name] = typ
+						}
+					}
+					return true
+				}
+			}
+			for i, lhs := range node.Lhs {
+				ident, ok := lhs.(*ast.Ident)
+				if !ok || ident.Name == "_" {
+					continue
+				}
+				if i >= len(node.Rhs) {
+					continue
+				}
+				if typ := inferTypeFromExpr(node.Rhs[i], registry); typ != "" {
+					varTypes[ident.Name] = typ
+				}
+			}
+		case *ast.CallExpr:
+			sel, ok := node.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel == nil {
+				return true
+			}
+			switch sel.Sel.Name {
+			case "BodyParser":
+				if info.InputType != "" || len(node.Args) == 0 {
+					return true
+				}
+				if unary, ok := node.Args[0].(*ast.UnaryExpr); ok && unary.Op == token.AND {
+					if ident, ok := unary.X.(*ast.Ident); ok {
+						if typ, ok := varTypes[ident.Name]; ok {
+							info.InputType = typ
+						}
+					}
+				}
+			case "JSON":
+				if len(node.Args) == 0 {
+					return true
+				}
+				status := "200"
+				if parentCall, ok := sel.X.(*ast.CallExpr); ok {
+					if statusSel, ok := parentCall.Fun.(*ast.SelectorExpr); ok && statusSel.Sel != nil && statusSel.Sel.Name == "Status" {
+						if len(parentCall.Args) == 1 {
+							status = normalizeStatusLiteral(parentCall.Args[0])
+						}
+					}
+				}
+				responseType := inferTypeFromExpr(node.Args[0], registry)
+				if responseType == "" {
+					if ident, ok := node.Args[0].(*ast.Ident); ok {
+						responseType = varTypes[ident.Name]
+					}
+				}
+				if comp, ok := node.Args[0].(*ast.CompositeLit); ok {
+					if schema := schemaFromCompositeLiteral(comp, varTypes, registry, info); schema != nil {
+						if info.ResponseSchemas == nil {
+							info.ResponseSchemas = make(map[string]Schema)
+						}
+						info.ResponseSchemas[status] = schema
+					}
+				}
+				if responseType != "" {
+					if info.Responses == nil {
+						info.Responses = make(map[string]string)
+					}
+					if _, exists := info.Responses[status]; !exists {
+						info.Responses[status] = responseType
+					}
+					if status == "200" && info.OutputType == "" {
+						info.OutputType = responseType
+					}
+				}
+			}
+		}
+		return true
+	})
+}
+
+func parseResponseAnnotation(fields []string, info *HandlerInfo) {
+	if len(fields) < 4 {
+		return
+	}
+	status := fields[1]
+	// swagger annotations often include {object} token at index 2.
+	typeIdx := 2
+	if fields[2] == "{object}" && len(fields) >= 4 {
+		typeIdx = 3
+	}
+	if typeIdx >= len(fields) {
+		return
+	}
+	typ := cleanTypeToken(fields[typeIdx])
+	if typ == "" {
+		return
+	}
+	if info.Responses == nil {
+		info.Responses = make(map[string]string)
+	}
+	info.Responses[status] = typ
+	if status == "200" && info.OutputType == "" {
+		info.OutputType = typ
+	}
+}
+
+func parseParamAnnotation(rest string, info *HandlerInfo) {
+	parts := splitAnnotationFields(rest)
+	if len(parts) < 3 {
+		return
+	}
+	name := parts[0]
+	location := canonicalParamLocation(parts[1])
+	typeToken := cleanTypeToken(parts[2])
+	required := false
+	if len(parts) >= 4 {
+		required = parseBoolToken(parts[3])
+	}
+	description := ""
+	if len(parts) >= 5 {
+		description = strings.Join(parts[4:], " ")
+	}
+
+	switch location {
+	case "body":
+		if info.InputType == "" {
+			info.InputType = typeToken
+		}
+		if !info.BodyRequired {
+			info.BodyRequired = required
+		}
+		info.BodyDefined = true
+		return
+	case "path":
+		required = true
+	case "formData":
+		info.FormParams = append(info.FormParams, Parameter{
+			Name:        name,
+			In:          location,
+			Type:        typeToken,
+			Required:    required,
+			Description: description,
+		})
+		return
+	}
+
+	info.Params = append(info.Params, Parameter{
+		Name:        name,
+		In:          location,
+		Type:        typeToken,
+		Required:    required,
+		Description: description,
+	})
+}
+
+func inferTypeFromExpr(expr ast.Expr, registry *TypeRegistry) string {
+	switch v := expr.(type) {
+	case *ast.CompositeLit:
+		return exprToString(v.Type)
+	case *ast.CallExpr:
+		if res := lookupFunctionReturnTypes(registry, v, 1); len(res) == 1 {
+			return res[0]
+		}
+		if ident, ok := v.Fun.(*ast.Ident); ok {
+			switch ident.Name {
+			case "new", "make":
+				if len(v.Args) > 0 {
+					return exprToString(v.Args[0])
+				}
+			}
+		}
+	case *ast.UnaryExpr:
+		if v.Op == token.AND {
+			return inferTypeFromExpr(v.X, registry)
+		}
+	case *ast.Ident:
+		return v.Name
+	}
+	return ""
+}
+
+func lookupFunctionReturnTypes(registry *TypeRegistry, call *ast.CallExpr, expected int) []string {
+	if registry == nil || call == nil {
+		return nil
+	}
+	name := functionName(call)
+	if name == "" {
+		return nil
+	}
+	if res, ok := registry.LookupFunction(name, expected); ok {
+		return res
+	}
+	return nil
+}
+
+func functionName(call *ast.CallExpr) string {
+	switch fn := call.Fun.(type) {
+	case *ast.Ident:
+		return fn.Name
+	case *ast.SelectorExpr:
+		if fn.Sel != nil {
+			return fn.Sel.Name
+		}
+	}
+	return ""
+}
+
+func normalizeStatusLiteral(expr ast.Expr) string {
+	switch v := expr.(type) {
+	case *ast.BasicLit:
+		return strings.Trim(v.Value, "\"")
+	case *ast.SelectorExpr:
+		rendered := exprToString(v)
+		if code, ok := httpStatusLookup[rendered]; ok {
+			return code
+		}
+		return rendered
+	case *ast.Ident:
+		return v.Name
+	default:
+		return exprToString(v)
+	}
+}
+
+var httpStatusLookup = map[string]string{
+	"http.StatusOK":                  "200",
+	"http.StatusCreated":             "201",
+	"http.StatusAccepted":            "202",
+	"http.StatusNoContent":           "204",
+	"http.StatusBadRequest":          "400",
+	"http.StatusUnauthorized":        "401",
+	"http.StatusForbidden":           "403",
+	"http.StatusNotFound":            "404",
+	"http.StatusNotImplemented":      "501",
+	"http.StatusConflict":            "409",
+	"http.StatusInternalServerError": "500",
+	"http.StatusServiceUnavailable":  "503",
+}
+
+func splitAnnotationFields(input string) []string {
+	if input == "" {
+		return nil
+	}
+	var (
+		result  []string
+		current strings.Builder
+		inQuote bool
+		escape  bool
+	)
+	for _, r := range input {
+		switch {
+		case escape:
+			current.WriteRune(r)
+			escape = false
+		case r == '\\' && inQuote:
+			escape = true
+		case r == '"':
+			inQuote = !inQuote
+		case (r == ' ' || r == '\t') && !inQuote:
+			if current.Len() > 0 {
+				result = append(result, current.String())
+				current.Reset()
+			}
+		default:
+			current.WriteRune(r)
+		}
+	}
+	if current.Len() > 0 {
+		result = append(result, current.String())
+	}
+	return result
+}
+
+func parseBoolToken(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "true", "1", "yes", "required":
+		return true
+	default:
+		return false
+	}
+}
+
+func canonicalParamLocation(value string) string {
+	v := strings.TrimSpace(strings.ToLower(value))
+	switch v {
+	case "path", "query", "header", "cookie", "body":
+		return v
+	case "formdata", "form":
+		return "formData"
+	default:
+		return v
+	}
+}
+
+func schemaFromCompositeLiteral(comp *ast.CompositeLit, varTypes map[string]string, registry *TypeRegistry, info *HandlerInfo) Schema {
+	if comp == nil {
+		return nil
+	}
+	switch comp.Type.(type) {
+	case *ast.ArrayType:
+		return schemaFromArrayLiteral(comp, varTypes, registry, info)
+	case *ast.MapType:
+		return schemaFromMapLiteral(comp, varTypes, registry, info)
+	case *ast.SelectorExpr, *ast.Ident:
+		typeName := exprToString(comp.Type)
+		if strings.Contains(typeName, "Map") || strings.HasPrefix(typeName, "map[") {
+			return schemaFromMapLiteral(comp, varTypes, registry, info)
+		}
+	}
+	if len(comp.Elts) > 0 {
+		if _, ok := comp.Elts[0].(*ast.KeyValueExpr); ok {
+			return schemaFromMapLiteral(comp, varTypes, registry, info)
+		}
+		itemSchema := schemaForValueExpr(comp.Elts[0], varTypes, registry, info)
+		if itemSchema == nil {
+			itemSchema = Schema{"type": "object"}
+		}
+		return Schema{
+			"type":  "array",
+			"items": itemSchema,
+		}
+	}
+	return nil
+}
+
+func schemaFromArrayLiteral(comp *ast.CompositeLit, varTypes map[string]string, registry *TypeRegistry, info *HandlerInfo) Schema {
+	arrayType, _ := comp.Type.(*ast.ArrayType)
+	var itemSchema Schema
+	if len(comp.Elts) > 0 {
+		itemSchema = schemaForValueExpr(comp.Elts[0], varTypes, registry, info)
+	}
+	if itemSchema == nil && arrayType != nil {
+		itemSchema = schemaFromTypeString(exprToString(arrayType.Elt), info)
+	}
+	if itemSchema == nil {
+		itemSchema = Schema{"type": "object"}
+	}
+	return Schema{
+		"type":  "array",
+		"items": itemSchema,
+	}
+}
+
+func schemaFromMapLiteral(comp *ast.CompositeLit, varTypes map[string]string, registry *TypeRegistry, info *HandlerInfo) Schema {
+	props := make(map[string]interface{})
+	var required []string
+	for _, elt := range comp.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		key := literalKeyToString(kv.Key)
+		if key == "" {
+			continue
+		}
+		valSchema := schemaForValueExpr(kv.Value, varTypes, registry, info)
+		if valSchema == nil {
+			valSchema = Schema{"type": "string"}
+		}
+		props[key] = valSchema
+		required = append(required, key)
+	}
+	schema := Schema{"type": "object"}
+	if len(props) > 0 {
+		schema["properties"] = props
+		schema["additionalProperties"] = false
+	}
+	if len(required) > 0 {
+		sort.Strings(required)
+		schema["required"] = required
+	}
+	return schema
+}
+
+func literalKeyToString(expr ast.Expr) string {
+	switch v := expr.(type) {
+	case *ast.BasicLit:
+		if v.Kind == token.STRING {
+			if s, err := strconv.Unquote(v.Value); err == nil {
+				return s
+			}
+			return strings.Trim(v.Value, "\"")
+		}
+	case *ast.Ident:
+		return v.Name
+	}
+	return ""
+}
+
+func schemaForValueExpr(expr ast.Expr, varTypes map[string]string, registry *TypeRegistry, info *HandlerInfo) Schema {
+	switch v := expr.(type) {
+	case *ast.BasicLit:
+		switch v.Kind {
+		case token.STRING:
+			return Schema{"type": "string"}
+		case token.INT, token.IMAG, token.CHAR:
+			return Schema{"type": "integer"}
+		case token.FLOAT:
+			return Schema{"type": "number"}
+		}
+	case *ast.CompositeLit:
+		return schemaFromCompositeLiteral(v, varTypes, registry, info)
+	case *ast.UnaryExpr:
+		return schemaForValueExpr(v.X, varTypes, registry, info)
+	case *ast.Ident:
+		name := strings.ToLower(v.Name)
+		if name == "true" || name == "false" {
+			return Schema{"type": "boolean"}
+		}
+		if typeName := varTypes[v.Name]; typeName != "" {
+			return schemaFromTypeString(typeName, info)
+		}
+		return Schema{"type": "string"}
+	case *ast.SelectorExpr:
+		typeName := exprToString(v)
+		if typeName != "" {
+			return schemaFromTypeString(typeName, info)
+		}
+	case *ast.CallExpr:
+		if typeName := inferTypeFromExpr(v, registry); typeName != "" {
+			return schemaFromTypeString(typeName, info)
+		}
+	}
+	return Schema{"type": "string"}
+}
+
+func schemaFromTypeString(typeName string, info *HandlerInfo) Schema {
+	if typeName == "" {
+		return Schema{"type": "string"}
+	}
+	t := strings.TrimSpace(typeName)
+	for strings.HasPrefix(t, "*") {
+		t = strings.TrimPrefix(t, "*")
+	}
+	if strings.HasPrefix(t, "[]") {
+		items := schemaFromTypeString(t[2:], info)
+		return Schema{
+			"type":  "array",
+			"items": items,
+		}
+	}
+	lower := strings.ToLower(t)
+	switch lower {
+	case "string":
+		return Schema{"type": "string"}
+	case "bool", "boolean":
+		return Schema{"type": "boolean"}
+	case "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64":
+		return Schema{"type": "integer"}
+	case "float32", "float64":
+		return Schema{"type": "number"}
+	case "time.time":
+		return Schema{"type": "string", "format": "date-time"}
+	case "[]byte":
+		return Schema{"type": "string", "format": "byte"}
+	}
+	component := buildComponentName(t)
+	if component != "" {
+		if info != nil {
+			recordNeededComponent(info, t)
+		}
+		return Schema{"$ref": fmt.Sprintf("#/components/schemas/%s", component)}
+	}
+	return Schema{"type": "object"}
+}
+
+func recordNeededComponent(info *HandlerInfo, typeName string) {
+	if info == nil || typeName == "" {
+		return
+	}
+	key := strings.TrimSpace(typeName)
+	for _, existing := range info.NeededComponents {
+		if existing == key {
+			return
+		}
+	}
+	info.NeededComponents = append(info.NeededComponents, key)
+}
+
+func appendUnique(dst []string, values ...string) []string {
+	if len(values) == 0 {
+		return dst
+	}
+	existing := make(map[string]struct{}, len(dst))
+	for _, v := range dst {
+		existing[strings.ToLower(v)] = struct{}{}
+	}
+	for _, v := range values {
+		val := strings.TrimSpace(v)
+		if val == "" {
+			continue
+		}
+		key := strings.ToLower(val)
+		if _, ok := existing[key]; ok {
+			continue
+		}
+		existing[key] = struct{}{}
+		dst = append(dst, val)
+	}
+	return dst
+}
+
+func splitCSV(value string) []string {
+	if value == "" {
+		return nil
+	}
+	parts := strings.Split(value, ",")
+	for i, p := range parts {
+		parts[i] = strings.TrimSpace(p)
+	}
+	return parts
+}
+
+func cleanTypeToken(token string) string {
+	token = strings.TrimSpace(token)
+	token = strings.Trim(token, "{}")
+	token = strings.TrimPrefix(token, "*")
+	return token
+}
+
+func buildComponentName(typeName string) string {
+	cleaned := strings.TrimSpace(typeName)
+	cleaned = strings.TrimPrefix(cleaned, "*")
+	cleaned = strings.ReplaceAll(cleaned, "[]", "Array")
+	cleaned = strings.ReplaceAll(cleaned, ".", "_")
+	cleaned = strings.ReplaceAll(cleaned, "{}", "")
+	cleaned = strings.ReplaceAll(cleaned, " ", "")
+	return cleaned
+}
