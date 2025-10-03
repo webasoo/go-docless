@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,13 +15,14 @@ import (
 
 // RouteInfo stores details about a Fiber route discovered in a Register method.
 type RouteInfo struct {
-	Method      string // HTTP verb, e.g. GET, POST
-	Path        string // unquoted route path
-	Package     string // Go package name
-	File        string // absolute or relative file path where route was declared
-	HandlerExpr string // raw expression passed to router (e.g. h.syncFromUpstream)
-	HandlerName string // extracted function/method identifier (e.g. syncFromUpstream)
-	HandlerID   string // stable identifier (file + handler name)
+	Method            string // HTTP verb, e.g. GET, POST
+	Path              string // unquoted route path
+	Package           string // Go package name
+	File              string // absolute or relative file path where route was declared
+	HandlerExpr       string // raw expression passed to router (e.g. h.syncFromUpstream)
+	HandlerName       string // extracted function/method identifier (e.g. syncFromUpstream)
+	HandlerID         string // stable identifier (file + handler name)
+	HandlerImportPath string // fully qualified import path when handler lives in another package
 }
 
 var httpVerbs = map[string]struct{}{
@@ -92,6 +94,23 @@ func findRoutesInFile(path string) ([]RouteInfo, error) {
 
 	prefixes := make(map[string]string)
 	var routes []RouteInfo
+	importAliases := make(map[string]string)
+	for _, imp := range fileNode.Imports {
+		alias := ""
+		if imp.Name != nil {
+			alias = strings.TrimSpace(imp.Name.Name)
+		}
+		importPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		if alias == "" {
+			alias = stdpath.Base(importPath)
+		}
+		if alias != "" && alias != "." && alias != "_" {
+			importAliases[alias] = importPath
+		}
+	}
 
 	ast.Inspect(fileNode, func(n ast.Node) bool {
 		switch node := n.(type) {
@@ -100,7 +119,7 @@ func findRoutesInFile(path string) ([]RouteInfo, error) {
 		case *ast.ValueSpec:
 			handleGroupValueSpec(prefixes, node)
 		case *ast.CallExpr:
-			if route, ok := extractRouteFromCall(node, fileNode, path, prefixes); ok {
+			if route, ok := extractRouteFromCall(node, fileNode, path, prefixes, importAliases); ok {
 				routes = append(routes, route)
 			}
 		}
@@ -160,7 +179,7 @@ func groupPrefixFromCall(prefixes map[string]string, call *ast.CallExpr) (string
 	return basePrefix, true
 }
 
-func extractRouteFromCall(call *ast.CallExpr, file *ast.File, filePath string, prefixes map[string]string) (RouteInfo, bool) {
+func extractRouteFromCall(call *ast.CallExpr, file *ast.File, filePath string, prefixes map[string]string, imports map[string]string) (RouteInfo, bool) {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok || sel.Sel == nil {
 		return RouteInfo{}, false
@@ -191,7 +210,7 @@ func extractRouteFromCall(call *ast.CallExpr, file *ast.File, filePath string, p
 		return RouteInfo{}, false
 	}
 
-	handlerExpr, handlerName := handlerInfoFromCall(call)
+	handlerExpr, handlerName, handlerImport := handlerInfoFromCall(call, imports)
 	if handlerName == "" {
 		return RouteInfo{}, false
 	}
@@ -200,27 +219,33 @@ func extractRouteFromCall(call *ast.CallExpr, file *ast.File, filePath string, p
 	fullPath := joinRoutePath(prefix, pathValue)
 
 	return RouteInfo{
-		Method:      method,
-		Path:        fullPath,
-		Package:     file.Name.Name,
-		File:        filePath,
-		HandlerExpr: handlerExpr,
-		HandlerName: handlerName,
-		HandlerID:   buildHandlerID(filePath, handlerName),
+		Method:            method,
+		Path:              fullPath,
+		Package:           file.Name.Name,
+		File:              filePath,
+		HandlerExpr:       handlerExpr,
+		HandlerName:       handlerName,
+		HandlerImportPath: handlerImport,
+		HandlerID:         buildHandlerID(filePath, handlerImport, handlerName),
 	}, true
 }
 
-func handlerInfoFromCall(call *ast.CallExpr) (string, string) {
+func handlerInfoFromCall(call *ast.CallExpr, imports map[string]string) (string, string, string) {
 	if len(call.Args) < 2 {
-		return "", ""
+		return "", "", ""
 	}
 	switch h := call.Args[1].(type) {
 	case *ast.Ident:
-		return h.Name, h.Name
+		return h.Name, h.Name, ""
 	case *ast.SelectorExpr:
-		return exprToString(h), h.Sel.Name
+		if ident, ok := h.X.(*ast.Ident); ok {
+			if importPath := imports[ident.Name]; importPath != "" {
+				return exprToString(h), h.Sel.Name, importPath
+			}
+		}
+		return exprToString(h), h.Sel.Name, ""
 	default:
-		return exprToString(h), ""
+		return exprToString(h), "", ""
 	}
 }
 
@@ -263,9 +288,12 @@ func computePrefix(prefixes map[string]string, expr ast.Expr) string {
 	}
 }
 
-func buildHandlerID(filePath, handlerName string) string {
+func buildHandlerID(filePath, importPath, handlerName string) string {
 	if handlerName == "" {
-		return handlerName
+		return ""
+	}
+	if strings.TrimSpace(importPath) != "" {
+		return importPath + "::" + handlerName
 	}
 	rel := filepath.ToSlash(filePath)
 	return rel + "::" + handlerName

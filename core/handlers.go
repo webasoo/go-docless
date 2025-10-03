@@ -1,10 +1,14 @@
 package core
 
 import (
+	"bufio"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,12 +48,17 @@ type Parameter struct {
 
 // BuildHandlerIndex groups routes by file and extracts handler metadata.
 func BuildHandlerIndex(routes []RouteInfo, workspaceRoot string) (map[string]HandlerInfo, *TypeRegistry, error) {
-	byFile := make(map[string][]RouteInfo)
+	local := make(map[string][]RouteInfo)
+	external := make(map[string][]RouteInfo)
 	for _, r := range routes {
 		if r.HandlerID == "" || r.HandlerName == "" {
 			continue
 		}
-		byFile[r.File] = append(byFile[r.File], r)
+		if strings.TrimSpace(r.HandlerImportPath) != "" {
+			external[r.HandlerImportPath] = append(external[r.HandlerImportPath], r)
+		} else {
+			local[r.File] = append(local[r.File], r)
+		}
 	}
 
 	result := make(map[string]HandlerInfo)
@@ -59,7 +68,8 @@ func BuildHandlerIndex(routes []RouteInfo, workspaceRoot string) (map[string]Han
 			return nil, nil, err
 		}
 	}
-	for file, items := range byFile {
+
+	for file, items := range local {
 		infos, err := analyzeHandlersInFile(file, items, registry)
 		if err != nil {
 			return nil, nil, err
@@ -68,6 +78,30 @@ func BuildHandlerIndex(routes []RouteInfo, workspaceRoot string) (map[string]Han
 			result[id] = info
 		}
 	}
+
+	if len(external) == 0 {
+		return result, registry, nil
+	}
+
+	modulePath, err := modulePathFromRoot(workspaceRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	for importPath, items := range external {
+		dir, err := resolveImportDir(workspaceRoot, modulePath, importPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		infos, err := analyzeHandlersInPackage(importPath, dir, items, registry)
+		if err != nil {
+			return nil, nil, err
+		}
+		for id, info := range infos {
+			result[id] = info
+		}
+	}
+
 	return result, registry, nil
 }
 
@@ -97,7 +131,10 @@ func analyzeHandlersInFile(filePath string, routes []RouteInfo, registry *TypeRe
 
 	needed := make(map[string]RouteInfo)
 	for _, r := range routes {
-		needed[r.HandlerName] = r
+		if r.HandlerID == "" {
+			continue
+		}
+		needed[r.HandlerID] = r
 	}
 
 	handlerInfos := make(map[string]HandlerInfo)
@@ -107,7 +144,8 @@ func analyzeHandlersInFile(filePath string, routes []RouteInfo, registry *TypeRe
 		if !ok || fn.Name == nil {
 			continue
 		}
-		route, ok := needed[fn.Name.Name]
+		id := buildHandlerID(filePath, "", fn.Name.Name)
+		route, ok := needed[id]
 		if !ok {
 			continue
 		}
@@ -134,6 +172,127 @@ func analyzeHandlersInFile(filePath string, routes []RouteInfo, registry *TypeRe
 	}
 
 	return handlerInfos, nil
+}
+
+func analyzeHandlersInPackage(importPath, dir string, routes []RouteInfo, registry *TypeRegistry) (map[string]HandlerInfo, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("core: unresolved directory for %s", importPath)
+	}
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, dir, func(info fs.FileInfo) bool {
+		name := info.Name()
+		if strings.HasSuffix(name, "_test.go") {
+			return false
+		}
+		return strings.HasSuffix(name, ".go")
+	}, parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+	needed := make(map[string]RouteInfo)
+	for _, r := range routes {
+		if r.HandlerID == "" {
+			continue
+		}
+		needed[r.HandlerID] = r
+	}
+
+	handlerInfos := make(map[string]HandlerInfo)
+
+	for _, pkg := range pkgs {
+		for filePath, node := range pkg.Files {
+			if registry != nil {
+				for _, decl := range node.Decls {
+					gen, ok := decl.(*ast.GenDecl)
+					if !ok || gen.Tok != token.TYPE {
+						continue
+					}
+					for _, spec := range gen.Specs {
+						ts, ok := spec.(*ast.TypeSpec)
+						if !ok {
+							continue
+						}
+						registry.Add(pkg.Name, filePath, ts)
+					}
+				}
+			}
+			for _, decl := range node.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Name == nil {
+					continue
+				}
+				id := buildHandlerID(filePath, importPath, fn.Name.Name)
+				route, ok := needed[id]
+				if !ok {
+					continue
+				}
+
+				info := HandlerInfo{
+					ID:        route.HandlerID,
+					Name:      fn.Name.Name,
+					Package:   pkg.Name,
+					File:      filePath,
+					Responses: make(map[string]string),
+				}
+
+				populateFromDoc(fn.Doc, &info)
+				populateFromBody(fn.Body, &info, registry)
+
+				if info.OutputType == "" {
+					if success, ok := info.Responses["200"]; ok {
+						info.OutputType = success
+					}
+				}
+
+				handlerInfos[route.HandlerID] = info
+			}
+		}
+	}
+
+	return handlerInfos, nil
+}
+
+func modulePathFromRoot(root string) (string, error) {
+	if root == "" {
+		return "", fmt.Errorf("core: workspace root required")
+	}
+	file, err := os.Open(filepath.Join(root, "go.mod"))
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, "module ") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "module ")), nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", err
+	}
+	return "", fmt.Errorf("core: module path not found in go.mod")
+}
+
+func resolveImportDir(root, modulePath, importPath string) (string, error) {
+	importPath = strings.TrimSpace(importPath)
+	if importPath == "" {
+		return "", fmt.Errorf("core: empty import path")
+	}
+	modulePath = strings.TrimSpace(modulePath)
+	if modulePath == "" {
+		return "", fmt.Errorf("core: module path unknown")
+	}
+	if !strings.HasPrefix(importPath, modulePath) {
+		return "", fmt.Errorf("core: import %s outside module %s", importPath, modulePath)
+	}
+	rel := strings.TrimPrefix(importPath, modulePath)
+	rel = strings.TrimPrefix(rel, "/")
+	if rel == "" {
+		return root, nil
+	}
+	return filepath.Join(root, filepath.FromSlash(rel)), nil
 }
 
 func populateFromDoc(doc *ast.CommentGroup, info *HandlerInfo) {
