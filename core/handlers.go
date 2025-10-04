@@ -671,10 +671,47 @@ func lookupFunctionReturnTypes(registry *TypeRegistry, call *ast.CallExpr, expec
 	if name == "" {
 		return nil
 	}
-	if res, ok := registry.LookupFunction(name, expected); ok {
-		return res
+	candidates := registry.functions[name]
+	if len(candidates) == 0 {
+		return nil
 	}
-	return nil
+	alias := ""
+	if expr := strings.TrimSpace(exprToString(call.Fun)); expr != "" {
+		if idx := strings.LastIndex(expr, "."); idx > 0 {
+			alias = strings.TrimSpace(expr[:idx])
+		}
+	}
+	filtered := candidates
+	if alias != "" {
+		alias = strings.TrimPrefix(alias, "*")
+		aliasLower := strings.ToLower(alias)
+		var tmp []FuncSignature
+		for _, cand := range candidates {
+			if strings.ToLower(cand.Package) == aliasLower {
+				tmp = append(tmp, cand)
+			}
+		}
+		if len(tmp) > 0 {
+			filtered = tmp
+		}
+	}
+	if len(filtered) == 1 {
+		if expected == 0 || len(filtered[0].Results) == expected {
+			return filtered[0].Results
+		}
+		return nil
+	}
+	var match []string
+	for _, cand := range filtered {
+		if expected > 0 && len(cand.Results) != expected {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = cand.Results
+	}
+	return match
 }
 
 func functionName(call *ast.CallExpr) string {
