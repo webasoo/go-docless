@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/parser"
 	"go/token"
 	"net/http"
 	"sort"
@@ -58,10 +59,11 @@ func GenerateOpenAPI(routes []RouteInfo, handlers map[string]HandlerInfo, types 
 			continue
 		}
 
-		pathItem := paths[route.Path]
+		specPath := normalizeOpenAPIPath(route.Path)
+		pathItem := paths[specPath]
 		if pathItem == nil {
 			pathItem = make(PathItem)
-			paths[route.Path] = pathItem
+			paths[specPath] = pathItem
 		}
 
 		summary := handler.Summary
@@ -334,6 +336,12 @@ func schemaOrRef(typeName, pkg string, builder *componentBuilder) map[string]int
 	// Dereference pointers eagerly.
 	for strings.HasPrefix(typeName, "*") {
 		typeName = strings.TrimPrefix(typeName, "*")
+		typeName = strings.TrimSpace(typeName)
+	}
+
+	trimmed := strings.TrimSpace(typeName)
+	if strings.HasPrefix(trimmed, "struct") {
+		return schemaFromInlineStruct(trimmed, pkg, builder)
 	}
 
 	if strings.HasPrefix(typeName, "[]") {
@@ -389,6 +397,105 @@ func schemaOrRef(typeName, pkg string, builder *componentBuilder) map[string]int
 	return map[string]interface{}{
 		"$ref": fmt.Sprintf("#/components/schemas/%s", compName),
 	}
+}
+
+func schemaFromInlineStruct(typeExpr, pkg string, builder *componentBuilder) map[string]interface{} {
+	expr, err := parser.ParseExpr(typeExpr)
+	if err != nil {
+		return map[string]interface{}{"type": "object"}
+	}
+	structType, ok := expr.(*ast.StructType)
+	if !ok {
+		return map[string]interface{}{"type": "object"}
+	}
+	return schemaFromStructType(structType, pkg, builder)
+}
+
+func schemaFromStructType(structType *ast.StructType, pkg string, builder *componentBuilder) map[string]interface{} {
+	if structType == nil {
+		return map[string]interface{}{"type": "object"}
+	}
+
+	props := make(map[string]interface{})
+	var required []string
+
+	for _, field := range structType.Fields.List {
+		if len(field.Names) == 0 {
+			continue
+		}
+		for _, name := range field.Names {
+			if name == nil || name.Name == "" {
+				continue
+			}
+			meta := extractJSONMetadata(field, name.Name)
+			if meta.skip || meta.name == "" {
+				continue
+			}
+			fieldSchema := schemaForStructField(field.Type, pkg, builder)
+			if fieldSchema == nil {
+				fieldSchema = map[string]interface{}{"type": "string"}
+			}
+			props[meta.name] = fieldSchema
+			optional := meta.omitEmpty || isPointerType(field.Type)
+			if !optional {
+				required = append(required, meta.name)
+			}
+		}
+	}
+
+	schema := map[string]interface{}{"type": "object"}
+	if len(props) > 0 {
+		schema["properties"] = props
+	}
+	if len(required) > 0 {
+		sort.Strings(required)
+		schema["required"] = required
+	}
+	return schema
+}
+
+func schemaForStructField(expr ast.Expr, pkg string, builder *componentBuilder) map[string]interface{} {
+	if expr == nil {
+		return map[string]interface{}{"type": "string"}
+	}
+	return schemaOrRef(exprToString(expr), pkg, builder)
+}
+
+func normalizeOpenAPIPath(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "/"
+	}
+	segments := strings.Split(path, "/")
+	for i, segment := range segments {
+		if segment == "" {
+			continue
+		}
+		trimmed := strings.TrimSpace(segment)
+		switch {
+		case strings.HasPrefix(trimmed, ":"):
+			name := strings.TrimPrefix(trimmed, ":")
+			name = strings.TrimSpace(name)
+			if name == "" {
+				name = "param"
+			}
+			segments[i] = "{" + name + "}"
+		case strings.HasPrefix(trimmed, "*"):
+			name := strings.TrimPrefix(trimmed, "*")
+			name = strings.TrimSpace(name)
+			if name == "" {
+				name = "wildcard"
+			}
+			segments[i] = "{" + name + "}"
+		default:
+			segments[i] = trimmed
+		}
+	}
+	result := strings.Join(segments, "/")
+	if !strings.HasPrefix(result, "/") {
+		result = "/" + result
+	}
+	return result
 }
 
 func pickFirst(values []string, fallback string) string {

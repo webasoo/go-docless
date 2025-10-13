@@ -519,6 +519,20 @@ func populateFromBody(body *ast.BlockStmt, info *HandlerInfo, registry *TypeRegi
 						}
 					}
 				}
+			case "FormFile":
+				if len(node.Args) == 0 {
+					return true
+				}
+				if lit, ok := node.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					if name, err := strconv.Unquote(lit.Value); err == nil {
+						ensureFormParam(info, Parameter{
+							Name:     name,
+							In:       "formData",
+							Type:     "file",
+							Required: true,
+						})
+					}
+				}
 			case "JSON":
 				if len(node.Args) == 0 {
 					return true
@@ -531,35 +545,144 @@ func populateFromBody(body *ast.BlockStmt, info *HandlerInfo, registry *TypeRegi
 						}
 					}
 				}
-				responseType := inferTypeFromExpr(node.Args[0], registry)
-				if responseType == "" {
-					if ident, ok := node.Args[0].(*ast.Ident); ok {
-						responseType = varTypes[ident.Name]
-					}
-				}
-				if comp, ok := node.Args[0].(*ast.CompositeLit); ok {
-					if schema := schemaFromCompositeLiteral(comp, varTypes, registry, info); schema != nil {
-						if info.ResponseSchemas == nil {
-							info.ResponseSchemas = make(map[string]Schema)
-						}
-						info.ResponseSchemas[status] = schema
-					}
-				}
-				if responseType != "" {
-					if info.Responses == nil {
-						info.Responses = make(map[string]string)
-					}
-					if _, exists := info.Responses[status]; !exists {
-						info.Responses[status] = responseType
-					}
-					if status == "200" && info.OutputType == "" {
-						info.OutputType = responseType
-					}
-				}
+				addResponseFromExpr(info, status, node.Args[0], varTypes, registry)
 			}
+		case *ast.ReturnStmt:
+			handleReturnResponses(node, info, varTypes, registry)
 		}
 		return true
 	})
+}
+
+func handleReturnResponses(ret *ast.ReturnStmt, info *HandlerInfo, varTypes map[string]string, registry *TypeRegistry) {
+	if ret == nil || info == nil {
+		return
+	}
+	for _, result := range ret.Results {
+		call, ok := result.(*ast.CallExpr)
+		if !ok {
+			continue
+		}
+		if handleResponseHelper(call, info, varTypes, registry) {
+			continue
+		}
+	}
+}
+
+func handleResponseHelper(call *ast.CallExpr, info *HandlerInfo, varTypes map[string]string, registry *TypeRegistry) bool {
+	if call == nil || info == nil {
+		return false
+	}
+	name := functionName(call)
+	if name == "" {
+		return false
+	}
+	switch name {
+	case "OKResult":
+		if len(call.Args) < 2 {
+			return false
+		}
+		addResponseFromExpr(info, "200", call.Args[1], varTypes, registry)
+		return true
+	case "JSON":
+		if len(call.Args) < 3 {
+			return false
+		}
+		status := normalizeStatusLiteral(call.Args[1])
+		if status == "" {
+			status = "200"
+		}
+		addResponseFromExpr(info, status, call.Args[2], varTypes, registry)
+		return true
+	case "BadRequest":
+		ensureErrorResponse(info, "400")
+		return true
+	case "NotFound":
+		ensureErrorResponse(info, "404")
+		return true
+	case "InternalError":
+		ensureErrorResponse(info, "500")
+		return true
+	default:
+		return false
+	}
+}
+
+func ensureErrorResponse(info *HandlerInfo, status string) {
+	if info == nil || status == "" {
+		return
+	}
+	if info.Responses == nil {
+		info.Responses = make(map[string]string)
+	}
+	if _, exists := info.Responses[status]; !exists {
+		info.Responses[status] = "fiber.Map"
+	}
+	if info.ResponseSchemas == nil {
+		info.ResponseSchemas = make(map[string]Schema)
+	}
+	if _, exists := info.ResponseSchemas[status]; !exists {
+		info.ResponseSchemas[status] = Schema{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"error": map[string]interface{}{"type": "string"},
+			},
+			"required": []string{"error"},
+		}
+	}
+}
+
+func addResponseFromExpr(info *HandlerInfo, status string, expr ast.Expr, varTypes map[string]string, registry *TypeRegistry) {
+	if info == nil || expr == nil || status == "" {
+		return
+	}
+	responseType := inferTypeFromExpr(expr, registry)
+	if ident, ok := expr.(*ast.Ident); ok {
+		if inferred := varTypes[ident.Name]; inferred != "" {
+			responseType = inferred
+		} else if responseType == "" {
+			responseType = ident.Name
+		}
+	}
+	if comp, ok := expr.(*ast.CompositeLit); ok {
+		if schema := schemaFromCompositeLiteral(comp, varTypes, registry, info); schema != nil {
+			if info.ResponseSchemas == nil {
+				info.ResponseSchemas = make(map[string]Schema)
+			}
+			if _, exists := info.ResponseSchemas[status]; !exists {
+				info.ResponseSchemas[status] = schema
+			}
+		}
+	}
+	if responseType == "" {
+		return
+	}
+	if info.Responses == nil {
+		info.Responses = make(map[string]string)
+	}
+	if _, exists := info.Responses[status]; !exists {
+		info.Responses[status] = responseType
+	}
+	if status == "200" && info.OutputType == "" {
+		info.OutputType = responseType
+	}
+}
+
+func ensureFormParam(info *HandlerInfo, param Parameter) {
+	if info == nil || strings.TrimSpace(param.Name) == "" {
+		return
+	}
+	param.In = "formData"
+	if strings.TrimSpace(param.Type) == "" {
+		param.Type = "string"
+	}
+	key := strings.ToLower(param.Name)
+	for _, existing := range info.FormParams {
+		if strings.ToLower(existing.Name) == key {
+			return
+		}
+	}
+	info.FormParams = append(info.FormParams, param)
 }
 
 func parseResponseAnnotation(fields []string, info *HandlerInfo) {

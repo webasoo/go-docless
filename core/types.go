@@ -124,19 +124,50 @@ func (r *TypeRegistry) Resolve(typeName, defaultPkg string) (*TypeSpecInfo, stri
 			return info, pkg + "." + name
 		}
 	}
-	var matchInfo *TypeSpecInfo
-	var matchPkg string
+	var (
+		candidates    []*TypeSpecInfo
+		candidatePkgs []string
+	)
 	for pkgName, pkgMap := range r.packages {
 		if info := pkgMap[name]; info != nil {
-			if matchInfo != nil {
-				return nil, pkg + "." + name
-			}
-			matchInfo = info
-			matchPkg = pkgName
+			candidates = append(candidates, info)
+			candidatePkgs = append(candidatePkgs, pkgName)
 		}
 	}
-	if matchInfo != nil {
-		return matchInfo, matchPkg + "." + name
+	switch len(candidates) {
+	case 0:
+		return nil, pkg + "." + name
+	case 1:
+		return candidates[0], candidatePkgs[0] + "." + name
+	}
+	aliasLower := strings.ToLower(pkg)
+	var (
+		best    *TypeSpecInfo
+		bestPkg string
+	)
+	for i, info := range candidates {
+		pkgLower := strings.ToLower(candidatePkgs[i])
+		if aliasLower == "" {
+			continue
+		}
+		if aliasLower == pkgLower || strings.HasSuffix(aliasLower, pkgLower) {
+			if best != nil {
+				return nil, pkg + "." + name
+			}
+			best = info
+			bestPkg = candidatePkgs[i]
+		}
+	}
+	if best != nil {
+		return best, bestPkg + "." + name
+	}
+	defaultLower := strings.ToLower(strings.TrimSpace(defaultPkg))
+	if defaultLower != "" {
+		for i, info := range candidates {
+			if strings.ToLower(candidatePkgs[i]) == defaultLower {
+				return info, candidatePkgs[i] + "." + name
+			}
+		}
 	}
 	return nil, pkg + "." + name
 }
