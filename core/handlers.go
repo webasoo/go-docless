@@ -533,6 +533,15 @@ func populateFromBody(body *ast.BlockStmt, info *HandlerInfo, registry *TypeRegi
 						})
 					}
 				}
+			case "Query":
+				if len(node.Args) == 0 {
+					return true
+				}
+				if lit, ok := node.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					if name, err := strconv.Unquote(lit.Value); err == nil {
+						ensureQueryParam(info, name)
+					}
+				}
 			case "JSON":
 				if len(node.Args) == 0 {
 					return true
@@ -683,6 +692,28 @@ func ensureFormParam(info *HandlerInfo, param Parameter) {
 		}
 	}
 	info.FormParams = append(info.FormParams, param)
+}
+
+func ensureQueryParam(info *HandlerInfo, name string) {
+	if info == nil {
+		return
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	key := strings.ToLower(name)
+	for _, existing := range info.Params {
+		if strings.EqualFold(existing.In, "query") && strings.ToLower(existing.Name) == key {
+			return
+		}
+	}
+	info.Params = append(info.Params, Parameter{
+		Name:     name,
+		In:       "query",
+		Type:     "string",
+		Required: false,
+	})
 }
 
 func parseResponseAnnotation(fields []string, info *HandlerInfo) {
