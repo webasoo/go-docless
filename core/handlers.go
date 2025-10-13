@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +37,8 @@ type HandlerInfo struct {
 	ResponseSchemas  map[string]Schema
 	NeededComponents []string
 	queryParamHints  map[string]*queryParamHint
+	EmptyBodyStatus  map[string]bool
+	ctxVars          map[string]struct{}
 }
 
 // Parameter captures non-body inputs declared via annotations.
@@ -157,7 +160,10 @@ func analyzeHandlersInFile(filePath string, routes []RouteInfo, registry *TypeRe
 			Package:         node.Name.Name,
 			File:            filePath,
 			Responses:       make(map[string]string),
+			ResponseSchemas: make(map[string]Schema),
 			queryParamHints: make(map[string]*queryParamHint),
+			EmptyBodyStatus: make(map[string]bool),
+			ctxVars:         collectCtxParams(fn),
 		}
 
 		populateFromDoc(fn.Doc, &info)
@@ -236,7 +242,10 @@ func analyzeHandlersInPackage(importPath, dir string, routes []RouteInfo, regist
 					Package:         pkg.Name,
 					File:            filePath,
 					Responses:       make(map[string]string),
+					ResponseSchemas: make(map[string]Schema),
 					queryParamHints: make(map[string]*queryParamHint),
+					EmptyBodyStatus: make(map[string]bool),
+					ctxVars:         collectCtxParams(fn),
 				}
 
 				populateFromDoc(fn.Doc, &info)
@@ -547,6 +556,21 @@ func populateFromBody(body *ast.BlockStmt, info *HandlerInfo, registry *TypeRegi
 						})
 					}
 				}
+			case "FormValue":
+				if len(node.Args) == 0 {
+					return true
+				}
+				if lit, ok := node.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					if name, err := strconv.Unquote(lit.Value); err == nil {
+						ensureFormParam(info, Parameter{
+							Name:        name,
+							In:          "formData",
+							Type:        "string",
+							Required:    false,
+							Description: "",
+						})
+					}
+				}
 			case "Query":
 				if len(node.Args) == 0 {
 					return true
@@ -556,19 +580,34 @@ func populateFromBody(body *ast.BlockStmt, info *HandlerInfo, registry *TypeRegi
 						ensureQueryParam(info, name, false)
 					}
 				}
-			case "JSON":
+			case "QueryInt", "QueryBool", "QueryFloat":
 				if len(node.Args) == 0 {
 					return true
 				}
-				status := "200"
-				if parentCall, ok := sel.X.(*ast.CallExpr); ok {
-					if statusSel, ok := parentCall.Fun.(*ast.SelectorExpr); ok && statusSel.Sel != nil && statusSel.Sel.Name == "Status" {
-						if len(parentCall.Args) == 1 {
-							status = normalizeStatusLiteral(parentCall.Args[0])
+				if lit, ok := node.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					if name, err := strconv.Unquote(lit.Value); err == nil {
+						ensureQueryParam(info, name, false)
+					}
+				}
+			case "QueryParser":
+				if len(node.Args) == 0 {
+					return true
+				}
+				typeName := strings.TrimSpace(inferTypeFromExpr(node.Args[0], registry))
+				if direct := strings.TrimSpace(varTypes[typeName]); direct != "" {
+					typeName = direct
+				}
+				if typeName == "" {
+					if unary, ok := node.Args[0].(*ast.UnaryExpr); ok && unary.Op == token.AND {
+						if ident, ok := unary.X.(*ast.Ident); ok {
+							typeName = varTypes[ident.Name]
 						}
 					}
 				}
-				addResponseFromExpr(info, status, node.Args[0], varTypes, registry)
+				ensureQueryStructParams(info, typeName, registry)
+			}
+			if processCtxResponseCall(node, info, varTypes, registry) {
+				return true
 			}
 		case *ast.ReturnStmt:
 			handleReturnResponses(node, info, varTypes, registry)
@@ -586,6 +625,9 @@ func handleReturnResponses(ret *ast.ReturnStmt, info *HandlerInfo, varTypes map[
 		if !ok {
 			continue
 		}
+		if processCtxResponseCall(call, info, varTypes, registry) {
+			continue
+		}
 		if handleResponseHelper(call, info, varTypes, registry) {
 			continue
 		}
@@ -595,6 +637,9 @@ func handleReturnResponses(ret *ast.ReturnStmt, info *HandlerInfo, varTypes map[
 func handleResponseHelper(call *ast.CallExpr, info *HandlerInfo, varTypes map[string]string, registry *TypeRegistry) bool {
 	if call == nil || info == nil {
 		return false
+	}
+	if processCtxResponseCall(call, info, varTypes, registry) {
+		return true
 	}
 	name := functionName(call)
 	if name == "" {
@@ -699,6 +744,45 @@ func ensureErrorResponse(info *HandlerInfo, status string) {
 	}
 }
 
+func ensureEmptyResponse(info *HandlerInfo, status string) {
+	if info == nil || status == "" {
+		return
+	}
+	if info.EmptyBodyStatus == nil {
+		info.EmptyBodyStatus = make(map[string]bool)
+	}
+	info.EmptyBodyStatus[status] = true
+}
+
+func ensureBinaryResponse(info *HandlerInfo, status string) {
+	if info == nil || status == "" {
+		return
+	}
+	if info.ResponseSchemas == nil {
+		info.ResponseSchemas = make(map[string]Schema)
+	}
+	if _, exists := info.ResponseSchemas[status]; !exists {
+		info.ResponseSchemas[status] = Schema{
+			"type":   "string",
+			"format": "binary",
+		}
+	}
+}
+
+func ensureTextResponse(info *HandlerInfo, status string) {
+	if info == nil || status == "" {
+		return
+	}
+	if info.ResponseSchemas == nil {
+		info.ResponseSchemas = make(map[string]Schema)
+	}
+	if _, exists := info.ResponseSchemas[status]; !exists {
+		info.ResponseSchemas[status] = Schema{
+			"type": "string",
+		}
+	}
+}
+
 func addResponseFromExpr(info *HandlerInfo, status string, expr ast.Expr, varTypes map[string]string, registry *TypeRegistry) {
 	if info == nil || expr == nil || status == "" {
 		return
@@ -796,6 +880,133 @@ func ensureQueryParam(info *HandlerInfo, name string, allowMultiple bool) {
 	})
 }
 
+type ctxResponseKind int
+
+const (
+	ctxResponseUnknown ctxResponseKind = iota
+	ctxResponseJSON
+	ctxResponseEmpty
+	ctxResponseBinary
+	ctxResponseText
+)
+
+func processCtxResponseCall(call *ast.CallExpr, info *HandlerInfo, varTypes map[string]string, registry *TypeRegistry) bool {
+	if call == nil || info == nil {
+		return false
+	}
+	kind, status, body := classifyCtxResponseCall(call, info)
+	if kind == ctxResponseUnknown {
+		return false
+	}
+	if status == "" {
+		status = "200"
+	}
+	switch kind {
+	case ctxResponseJSON:
+		if body == nil {
+			return false
+		}
+		addResponseFromExpr(info, status, body, varTypes, registry)
+	case ctxResponseEmpty:
+		ensureEmptyResponse(info, status)
+	case ctxResponseBinary:
+		ensureBinaryResponse(info, status)
+		info.Produces = appendUnique(info.Produces, "application/octet-stream")
+	case ctxResponseText:
+		ensureTextResponse(info, status)
+		info.Produces = appendUnique(info.Produces, "text/plain")
+	default:
+		return false
+	}
+	return true
+}
+
+func classifyCtxResponseCall(call *ast.CallExpr, info *HandlerInfo) (ctxResponseKind, string, ast.Expr) {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil {
+		return ctxResponseUnknown, "", nil
+	}
+	method := sel.Sel.Name
+	status, ok := unwrapCtxReceiver(sel.X, info)
+	if !ok {
+		return ctxResponseUnknown, "", nil
+	}
+	switch method {
+	case "JSON":
+		if len(call.Args) == 0 {
+			return ctxResponseUnknown, "", nil
+		}
+		return ctxResponseJSON, status, call.Args[0]
+	case "SendStatus":
+		if len(call.Args) > 0 {
+			if normalized := normalizeStatusLiteral(call.Args[0]); normalized != "" {
+				status = normalized
+			}
+		}
+		return ctxResponseEmpty, status, nil
+	case "SendFile", "SendStream", "Download":
+		return ctxResponseBinary, status, nil
+	case "SendString":
+		return ctxResponseText, status, callArgOrNil(call, 0)
+	case "Redirect":
+		if len(call.Args) > 1 {
+			if normalized := normalizeStatusLiteral(call.Args[1]); normalized != "" {
+				status = normalized
+			}
+		}
+		return ctxResponseEmpty, status, nil
+	default:
+		return ctxResponseUnknown, "", nil
+	}
+}
+
+func callArgOrNil(call *ast.CallExpr, idx int) ast.Expr {
+	if call == nil || idx < 0 || idx >= len(call.Args) {
+		return nil
+	}
+	return call.Args[idx]
+}
+
+func unwrapCtxReceiver(expr ast.Expr, info *HandlerInfo) (string, bool) {
+	switch v := expr.(type) {
+	case *ast.CallExpr:
+		sel, ok := v.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel == nil {
+			return "", false
+		}
+		if sel.Sel.Name == "Status" {
+			status := "200"
+			if len(v.Args) > 0 {
+				if normalized := normalizeStatusLiteral(v.Args[0]); normalized != "" {
+					status = normalized
+				}
+			}
+			if _, ok := unwrapCtxReceiver(sel.X, info); !ok {
+				return "", false
+			}
+			return status, true
+		}
+		return "", false
+	case *ast.Ident:
+		if info.ctxVars == nil {
+			return "", false
+		}
+		_, ok := info.ctxVars[v.Name]
+		return "", ok
+	case *ast.StarExpr:
+		return unwrapCtxReceiver(v.X, info)
+	case *ast.SelectorExpr:
+		if ident, ok := v.X.(*ast.Ident); ok && info.ctxVars != nil {
+			if _, exists := info.ctxVars[ident.Name]; exists {
+				return "", true
+			}
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
 func collectQueryParamNames(expr ast.Expr, bindings map[string]string) []string {
 	if expr == nil {
 		return nil
@@ -858,6 +1069,139 @@ func extractQueryParamName(call *ast.CallExpr) (string, bool) {
 		return "", false
 	}
 	return name, true
+}
+
+func collectCtxParams(fn *ast.FuncDecl) map[string]struct{} {
+	result := make(map[string]struct{})
+	if fn == nil || fn.Type == nil || fn.Type.Params == nil {
+		return result
+	}
+	for _, field := range fn.Type.Params.List {
+		if field == nil || len(field.Names) == 0 {
+			continue
+		}
+		typeName := strings.TrimSpace(exprToString(field.Type))
+		if !isFiberCtxType(typeName) {
+			continue
+		}
+		for _, name := range field.Names {
+			if name == nil || name.Name == "" {
+				continue
+			}
+			result[name.Name] = struct{}{}
+		}
+	}
+	return result
+}
+
+func isFiberCtxType(typeName string) bool {
+	if typeName == "" {
+		return false
+	}
+	trimmed := strings.TrimPrefix(typeName, "*")
+	if trimmed == "fiber.Ctx" || trimmed == "fiberctx.Ctx" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(trimmed), "fiber") && strings.HasSuffix(trimmed, ".Ctx") {
+		return true
+	}
+	if trimmed == "Ctx" {
+		return true
+	}
+	return false
+}
+
+func ensureQueryStructParams(info *HandlerInfo, typeName string, registry *TypeRegistry) {
+	if info == nil {
+		return
+	}
+	typeName = strings.TrimSpace(typeName)
+	if typeName == "" {
+		return
+	}
+	for strings.HasPrefix(typeName, "*") {
+		typeName = strings.TrimPrefix(typeName, "*")
+	}
+	if registry == nil {
+		return
+	}
+	spec, _ := registry.Resolve(typeName, info.Package)
+	if spec == nil || spec.Spec == nil {
+		return
+	}
+	structType, ok := spec.Spec.Type.(*ast.StructType)
+	if !ok || structType.Fields == nil {
+		return
+	}
+	for _, field := range structType.Fields.List {
+		names, allowMany := queryFieldNames(field)
+		if len(names) == 0 {
+			continue
+		}
+		for _, name := range names {
+			ensureQueryParam(info, name, allowMany)
+		}
+	}
+}
+
+func queryFieldNames(field *ast.Field) ([]string, bool) {
+	if field == nil {
+		return nil, false
+	}
+	typeExpr := field.Type
+	isSlice := isSliceType(typeExpr)
+
+	nameFromTag := extractTag(field, "query")
+	if nameFromTag == "-" {
+		return nil, false
+	}
+	if nameFromTag != "" {
+		parts := strings.Split(nameFromTag, ",")
+		name := strings.TrimSpace(parts[0])
+		if name == "" && len(field.Names) > 0 && field.Names[0] != nil {
+			name = strings.TrimSpace(field.Names[0].Name)
+		}
+		if name == "" {
+			return nil, false
+		}
+		return []string{name}, isSlice
+	}
+	if len(field.Names) == 0 {
+		return nil, false
+	}
+	var names []string
+	for _, ident := range field.Names {
+		if ident == nil || ident.Name == "" {
+			continue
+		}
+		names = append(names, ident.Name)
+	}
+	return names, isSlice
+}
+
+func extractTag(field *ast.Field, key string) string {
+	if field == nil || field.Tag == nil {
+		return ""
+	}
+	raw, err := strconv.Unquote(field.Tag.Value)
+	if err != nil {
+		raw = strings.Trim(field.Tag.Value, "`")
+	}
+	tag := reflect.StructTag(raw)
+	return tag.Get(key)
+}
+
+func isSliceType(expr ast.Expr) bool {
+	switch t := expr.(type) {
+	case *ast.ArrayType:
+		return t.Len == nil
+	case *ast.StarExpr:
+		return isSliceType(t.X)
+	case *ast.Ident:
+		return strings.HasPrefix(strings.ToLower(t.Name), "[]")
+	default:
+		return false
+	}
 }
 
 func parseResponseAnnotation(fields []string, info *HandlerInfo) {

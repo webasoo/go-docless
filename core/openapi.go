@@ -223,21 +223,38 @@ func hasFileFormParam(params []Parameter) bool {
 
 func buildResponses(handler HandlerInfo, builder *componentBuilder) map[string]interface{} {
 	responses := make(map[string]interface{})
-	if len(handler.Responses) == 0 {
+	if len(handler.Responses) == 0 && len(handler.EmptyBodyStatus) == 0 && len(handler.ResponseSchemas) == 0 {
 		responses["200"] = map[string]interface{}{"description": "Success"}
 		return responses
 	}
 
-	statuses := make([]string, 0, len(handler.Responses))
+	statusSet := make(map[string]struct{})
 	for status := range handler.Responses {
+		statusSet[status] = struct{}{}
+	}
+	for status := range handler.EmptyBodyStatus {
+		statusSet[status] = struct{}{}
+	}
+	for status := range handler.ResponseSchemas {
+		statusSet[status] = struct{}{}
+	}
+	if len(statusSet) == 0 {
+		statusSet["200"] = struct{}{}
+	}
+
+	statuses := make([]string, 0, len(statusSet))
+	for status := range statusSet {
 		statuses = append(statuses, status)
 	}
 	sort.Strings(statuses)
 
 	for _, status := range statuses {
-		typ := handler.Responses[status]
 		resp := map[string]interface{}{
 			"description": statusDescription(status),
+		}
+		if handler.EmptyBodyStatus != nil && handler.EmptyBodyStatus[status] {
+			responses[status] = resp
+			continue
 		}
 		contentType := pickFirst(handler.Produces, "application/json")
 		if handler.ResponseSchemas != nil {
@@ -251,6 +268,7 @@ func buildResponses(handler HandlerInfo, builder *componentBuilder) map[string]i
 				continue
 			}
 		}
+		typ := strings.TrimSpace(handler.Responses[status])
 		schema := schemaOrRef(typ, handler.Package, builder)
 		if len(schema) > 0 {
 			resp["content"] = map[string]interface{}{
