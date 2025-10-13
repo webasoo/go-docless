@@ -35,6 +35,7 @@ type HandlerInfo struct {
 	FormParams       []Parameter
 	ResponseSchemas  map[string]Schema
 	NeededComponents []string
+	queryParamHints  map[string]*queryParamHint
 }
 
 // Parameter captures non-body inputs declared via annotations.
@@ -151,11 +152,12 @@ func analyzeHandlersInFile(filePath string, routes []RouteInfo, registry *TypeRe
 		}
 
 		info := HandlerInfo{
-			ID:        route.HandlerID,
-			Name:      fn.Name.Name,
-			Package:   node.Name.Name,
-			File:      filePath,
-			Responses: make(map[string]string),
+			ID:              route.HandlerID,
+			Name:            fn.Name.Name,
+			Package:         node.Name.Name,
+			File:            filePath,
+			Responses:       make(map[string]string),
+			queryParamHints: make(map[string]*queryParamHint),
 		}
 
 		populateFromDoc(fn.Doc, &info)
@@ -229,11 +231,12 @@ func analyzeHandlersInPackage(importPath, dir string, routes []RouteInfo, regist
 				}
 
 				info := HandlerInfo{
-					ID:        route.HandlerID,
-					Name:      fn.Name.Name,
-					Package:   pkg.Name,
-					File:      filePath,
-					Responses: make(map[string]string),
+					ID:              route.HandlerID,
+					Name:            fn.Name.Name,
+					Package:         pkg.Name,
+					File:            filePath,
+					Responses:       make(map[string]string),
+					queryParamHints: make(map[string]*queryParamHint),
 				}
 
 				populateFromDoc(fn.Doc, &info)
@@ -436,6 +439,8 @@ func populateFromBody(body *ast.BlockStmt, info *HandlerInfo, registry *TypeRegi
 		}
 	}
 
+	queryBindings := make(map[string]string)
+
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.DeclStmt:
@@ -466,6 +471,8 @@ func populateFromBody(body *ast.BlockStmt, info *HandlerInfo, registry *TypeRegi
 			}
 		case *ast.AssignStmt:
 			if node.Tok != token.DEFINE {
+				// track direct assignments (e.g. t = append(...))
+				handleAssignmentForQuery(node, info, varTypes, queryBindings)
 				return true
 			}
 			if len(node.Rhs) == 1 {
@@ -487,6 +494,12 @@ func populateFromBody(body *ast.BlockStmt, info *HandlerInfo, registry *TypeRegi
 							varTypes[ident.Name] = typ
 						}
 					}
+					names := collectQueryParamNames(call, queryBindings)
+					bindQueryNames(node.Lhs, names, queryBindings)
+					for _, name := range names {
+						ensureQueryParam(info, name, false)
+					}
+					handleCallForQueryHints(call, node.Lhs, info, queryBindings)
 					return true
 				}
 			}
@@ -502,6 +515,7 @@ func populateFromBody(body *ast.BlockStmt, info *HandlerInfo, registry *TypeRegi
 					varTypes[ident.Name] = typ
 				}
 			}
+			handleAssignmentForQuery(node, info, varTypes, queryBindings)
 		case *ast.CallExpr:
 			sel, ok := node.Fun.(*ast.SelectorExpr)
 			if !ok || sel.Sel == nil {
@@ -539,7 +553,7 @@ func populateFromBody(body *ast.BlockStmt, info *HandlerInfo, registry *TypeRegi
 				}
 				if lit, ok := node.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
 					if name, err := strconv.Unquote(lit.Value); err == nil {
-						ensureQueryParam(info, name)
+						ensureQueryParam(info, name, false)
 					}
 				}
 			case "JSON":
@@ -614,6 +628,50 @@ func handleResponseHelper(call *ast.CallExpr, info *HandlerInfo, varTypes map[st
 		return true
 	default:
 		return false
+	}
+}
+
+func handleAssignmentForQuery(assign *ast.AssignStmt, info *HandlerInfo, varTypes map[string]string, bindings map[string]string) {
+	if assign == nil || info == nil {
+		return
+	}
+	if len(assign.Rhs) != 1 {
+		return
+	}
+	switch rhs := assign.Rhs[0].(type) {
+	case *ast.CallExpr:
+		names := collectQueryParamNames(rhs, bindings)
+		bindQueryNames(assign.Lhs, names, bindings)
+		for _, name := range names {
+			ensureQueryParam(info, name, false)
+		}
+		handleCallForQueryHints(rhs, assign.Lhs, info, bindings)
+	case *ast.Ident:
+		if name, ok := bindings[rhs.Name]; ok {
+			bindQueryNames(assign.Lhs, []string{name}, bindings)
+		}
+	}
+}
+
+func handleCallForQueryHints(call *ast.CallExpr, lhs []ast.Expr, info *HandlerInfo, bindings map[string]string) {
+	if call == nil || info == nil {
+		return
+	}
+	if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "append" {
+		for idx, arg := range call.Args {
+			if idx == 0 {
+				continue
+			}
+			names := collectQueryParamNames(arg, bindings)
+			for _, name := range names {
+				ensureQueryParam(info, name, true)
+			}
+		}
+		return
+	}
+	names := collectQueryParamNames(call, bindings)
+	for _, name := range names {
+		ensureQueryParam(info, name, false)
 	}
 }
 
@@ -694,7 +752,11 @@ func ensureFormParam(info *HandlerInfo, param Parameter) {
 	info.FormParams = append(info.FormParams, param)
 }
 
-func ensureQueryParam(info *HandlerInfo, name string) {
+type queryParamHint struct {
+	allowMultiple bool
+}
+
+func ensureQueryParam(info *HandlerInfo, name string, allowMultiple bool) {
 	if info == nil {
 		return
 	}
@@ -703,17 +765,99 @@ func ensureQueryParam(info *HandlerInfo, name string) {
 		return
 	}
 	key := strings.ToLower(name)
-	for _, existing := range info.Params {
-		if strings.EqualFold(existing.In, "query") && strings.ToLower(existing.Name) == key {
+	if info.queryParamHints == nil {
+		info.queryParamHints = make(map[string]*queryParamHint)
+	}
+	hint := info.queryParamHints[key]
+	if hint == nil {
+		hint = &queryParamHint{}
+		info.queryParamHints[key] = hint
+	}
+	if allowMultiple {
+		hint.allowMultiple = true
+	}
+	paramType := "string"
+	if hint.allowMultiple {
+		paramType = "[]string"
+	}
+	for i := range info.Params {
+		if strings.EqualFold(info.Params[i].In, "query") && strings.ToLower(info.Params[i].Name) == key {
+			if hint.allowMultiple && !strings.HasPrefix(info.Params[i].Type, "[]") {
+				info.Params[i].Type = "[]string"
+			}
 			return
 		}
 	}
 	info.Params = append(info.Params, Parameter{
 		Name:     name,
 		In:       "query",
-		Type:     "string",
+		Type:     paramType,
 		Required: false,
 	})
+}
+
+func collectQueryParamNames(expr ast.Expr, bindings map[string]string) []string {
+	if expr == nil {
+		return nil
+	}
+	var names []string
+	switch v := expr.(type) {
+	case *ast.CallExpr:
+		if name, ok := extractQueryParamName(v); ok {
+			names = append(names, name)
+		}
+		for _, arg := range v.Args {
+			names = append(names, collectQueryParamNames(arg, bindings)...)
+		}
+	case *ast.Ident:
+		if name, ok := bindings[v.Name]; ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func bindQueryNames(lhs []ast.Expr, names []string, bindings map[string]string) {
+	if len(names) == 0 || len(lhs) == 0 {
+		return
+	}
+	selected := names[0]
+	for _, target := range lhs {
+		if ident, ok := target.(*ast.Ident); ok && ident.Name != "_" {
+			if bindings != nil {
+				bindings[ident.Name] = selected
+			}
+		}
+	}
+}
+
+func extractQueryParamName(call *ast.CallExpr) (string, bool) {
+	if call == nil {
+		return "", false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil {
+		return "", false
+	}
+	if sel.Sel.Name != "Query" {
+		return "", false
+	}
+	if len(call.Args) == 0 {
+		return "", false
+	}
+	lit, ok := call.Args[0].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	name, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		name = strings.Trim(lit.Value, "\"")
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", false
+	}
+	return name, true
 }
 
 func parseResponseAnnotation(fields []string, info *HandlerInfo) {
