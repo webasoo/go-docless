@@ -6,7 +6,7 @@ handler analysis, static UIs, and framework adapters are provided as separate
 packages so you only import what you need.
 
 - **Language:** Go 1.22+
-- **CLI:** `docless` (generated when you install the root module)
+- **CLI:** `go-docless` (installed via `go install`; the binary adapts to whatever name you invoke it with)
 - **License:** [Docless Community License v1.0](./LICENSE)
 
 ## Packages & Use Cases
@@ -25,7 +25,7 @@ Install only what you require; Go will fetch shared dependencies automatically.
 ## Installation
 
 ```bash
-# Install the CLI (provides `docless`)
+# Install the CLI (installs the `go-docless` binary)
 go install github.com/webasoo/go-docless@latest
 
 # Add any adapter or helper package to your project
@@ -39,7 +39,7 @@ The CLI exposes a single sub-command:
 ```bash
 # generate <module-root>/openapi.json
 cd /path/to/your/project
-recipient@host$ docless generate
+recipient@host$ go-docless generate
 ```
 
 Key flags:
