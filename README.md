@@ -113,6 +113,7 @@ GOCACHE=$(pwd)/.gocache go run ./examples/http
 - Go 1.22 or newer is required.
 - Static assets are vendored via `go:generate go generate ./swagger ./redoc`.
 - Tests (TODO) will cover route discovery, CLI, and adapters.
+- See `docs/ROUTE_DISCOVERY.md` for an overview of how route/handler detection works.
 
 ## License
 
