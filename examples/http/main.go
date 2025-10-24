@@ -6,6 +6,7 @@ import (
 
 	"github.com/webasoo/go-docless/core"
 	"github.com/webasoo/go-docless/redoc"
+	"github.com/webasoo/go-docless/scalar"
 	"github.com/webasoo/go-docless/swagger"
 )
 
@@ -22,6 +23,11 @@ func main() {
 		log.Fatalf("register redoc: %v", err)
 	}
 
+	if err := scalar.RegisterFile(path); err != nil {
+		log.Fatalf("register scalar spec: %v", err)
+	}
+
+	log.Println("Scalar UI available at http://localhost:8080/scalar/")
 	log.Println("Swagger UI available at http://localhost:8080/swagger/")
 	log.Println("Redoc UI available at http://localhost:8080/redoc/")
 

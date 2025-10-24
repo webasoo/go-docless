@@ -16,6 +16,7 @@ packages so you only import what you need.
 | Core engine | `github.com/webasoo/go-docless/core` | Route discovery, handler metadata, OpenAPI JSON generation |
 | Swagger UI | `github.com/webasoo/go-docless/swagger` | Embedded Swagger UI assets served via `net/http` |
 | Redoc UI | `github.com/webasoo/go-docless/redoc` | Embedded Redoc viewer served via `net/http` |
+| Scalar UI | `github.com/webasoo/go-docless/scalar` | Embedded Scalar API Reference served via `net/http` |
 | Fiber adapter | `github.com/webasoo/go-docless/fiber-swagger` | Wraps Swagger handler for Fiber apps; auto-loads `openapi.json` |
 | Chi adapter | `github.com/webasoo/go-docless/chi-swagger` | Mounts Swagger UI on Chi routers |
 | Gin adapter | `github.com/webasoo/go-docless/gin-swagger` | Mounts Swagger UI on Gin routers |
@@ -64,12 +65,18 @@ Running `go generate ./...` will refresh `openapi.json`.
 
 Once the spec exists, add an adapter that fits your stack.
 
+Import whichever viewers you need, for example `github.com/webasoo/go-docless/swagger`,
+`github.com/webasoo/go-docless/redoc`, or `github.com/webasoo/go-docless/scalar`.
+
 ### Standard Library
 ```go
 if err := swagger.RegisterFile("openapi.json"); err != nil {
     log.Fatal(err)
 }
 if err := redoc.RegisterFile("openapi.json"); err != nil {
+    log.Fatal(err)
+}
+if err := scalar.RegisterFile("openapi.json"); err != nil {
     log.Fatal(err)
 }
 log.Fatal(http.ListenAndServe(":8080", nil))
@@ -99,7 +106,7 @@ if err := ginswagger.RegisterFile(router, "openapi.json"); err != nil {
 
 The `examples/` directory contains runnable samples that demonstrate:
 
-- `examples/http` – standard library server that serves Swagger + Redoc
+- `examples/http` – standard library server that serves Swagger + Redoc (Scalar ready)
 - `examples/fiber` – Fiber server wired to the adapter
 
 Run them after generating docs:
@@ -111,7 +118,7 @@ GOCACHE=$(pwd)/.gocache go run ./examples/http
 ## Development Notes
 
 - Go 1.22 or newer is required.
-- Static assets are vendored via `go:generate go generate ./swagger ./redoc`.
+- Static assets are vendored via `go:generate go generate ./swagger ./redoc ./scalar`.
 - Tests (TODO) will cover route discovery, CLI, and adapters.
 - See `docs/ROUTE_DISCOVERY.md` for an overview of how route/handler detection works.
 
