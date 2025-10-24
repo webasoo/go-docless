@@ -46,6 +46,7 @@ Key flags:
 
 ```bash
 -o <path>        # write to a custom file (relative paths resolved from module root)
+-root <path>     # project/module root to scan (defaults to cwd module)
 -route <dir>     # add extra directories to scan for routes (repeatable)
 -skip <prefix>   # ignore URLs with the given prefix (repeatable)
 ```

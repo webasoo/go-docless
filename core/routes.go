@@ -93,6 +93,7 @@ func findRoutesInFile(path string) ([]RouteInfo, error) {
 	}
 
 	prefixes := make(map[string]string)
+	handlerBindings := make(map[string]string)
 	var routes []RouteInfo
 	importAliases := make(map[string]string)
 	for _, imp := range fileNode.Imports {
@@ -115,11 +116,13 @@ func findRoutesInFile(path string) ([]RouteInfo, error) {
 	ast.Inspect(fileNode, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.AssignStmt:
+			trackHandlerAssign(handlerBindings, node, importAliases)
 			handleGroupAssign(prefixes, node)
 		case *ast.ValueSpec:
+			trackHandlerValueSpec(handlerBindings, node, importAliases)
 			handleGroupValueSpec(prefixes, node)
 		case *ast.CallExpr:
-			if route, ok := extractRouteFromCall(node, fileNode, path, prefixes, importAliases); ok {
+			if route, ok := extractRouteFromCall(node, fileNode, path, prefixes, importAliases, handlerBindings); ok {
 				routes = append(routes, route)
 			}
 		}
@@ -179,7 +182,72 @@ func groupPrefixFromCall(prefixes map[string]string, call *ast.CallExpr) (string
 	return basePrefix, true
 }
 
-func extractRouteFromCall(call *ast.CallExpr, file *ast.File, filePath string, prefixes map[string]string, imports map[string]string) (RouteInfo, bool) {
+func trackHandlerAssign(bindings map[string]string, stmt *ast.AssignStmt, imports map[string]string) {
+	if bindings == nil || len(stmt.Lhs) != 1 || len(stmt.Rhs) != 1 {
+		return
+	}
+	ident, ok := stmt.Lhs[0].(*ast.Ident)
+	if !ok || ident.Name == "" {
+		return
+	}
+	importPath := importPathFromExpr(stmt.Rhs[0], imports, bindings)
+	if importPath == "" {
+		return
+	}
+	bindings[ident.Name] = importPath
+}
+
+func trackHandlerValueSpec(bindings map[string]string, spec *ast.ValueSpec, imports map[string]string) {
+	if bindings == nil || len(spec.Names) == 0 {
+		return
+	}
+	for idx, name := range spec.Names {
+		if name == nil || name.Name == "" {
+			continue
+		}
+		var value ast.Expr
+		switch {
+		case len(spec.Values) == len(spec.Names):
+			value = spec.Values[idx]
+		case len(spec.Values) == 1:
+			value = spec.Values[0]
+		default:
+			continue
+		}
+		importPath := importPathFromExpr(value, imports, bindings)
+		if importPath == "" {
+			continue
+		}
+		bindings[name.Name] = importPath
+	}
+}
+
+func importPathFromExpr(expr ast.Expr, imports map[string]string, bindings map[string]string) string {
+	switch v := expr.(type) {
+	case *ast.CallExpr:
+		return importPathFromExpr(v.Fun, imports, bindings)
+	case *ast.SelectorExpr:
+		if ident, ok := v.X.(*ast.Ident); ok {
+			if importPath := imports[ident.Name]; importPath != "" {
+				return importPath
+			}
+			if importPath := bindings[ident.Name]; importPath != "" {
+				return importPath
+			}
+		}
+	case *ast.UnaryExpr:
+		return importPathFromExpr(v.X, imports, bindings)
+	case *ast.CompositeLit:
+		return importPathFromExpr(v.Type, imports, bindings)
+	case *ast.Ident:
+		if bindings != nil {
+			return bindings[v.Name]
+		}
+	}
+	return ""
+}
+
+func extractRouteFromCall(call *ast.CallExpr, file *ast.File, filePath string, prefixes map[string]string, imports, bindings map[string]string) (RouteInfo, bool) {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok || sel.Sel == nil {
 		return RouteInfo{}, false
@@ -210,7 +278,7 @@ func extractRouteFromCall(call *ast.CallExpr, file *ast.File, filePath string, p
 		return RouteInfo{}, false
 	}
 
-	handlerExpr, handlerName, handlerImport := handlerInfoFromCall(call, imports)
+	handlerExpr, handlerName, handlerImport := handlerInfoFromCall(call, imports, bindings)
 	if handlerName == "" {
 		return RouteInfo{}, false
 	}
@@ -230,7 +298,7 @@ func extractRouteFromCall(call *ast.CallExpr, file *ast.File, filePath string, p
 	}, true
 }
 
-func handlerInfoFromCall(call *ast.CallExpr, imports map[string]string) (string, string, string) {
+func handlerInfoFromCall(call *ast.CallExpr, imports, bindings map[string]string) (string, string, string) {
 	if len(call.Args) < 2 {
 		return "", "", ""
 	}
@@ -240,6 +308,9 @@ func handlerInfoFromCall(call *ast.CallExpr, imports map[string]string) (string,
 	case *ast.SelectorExpr:
 		if ident, ok := h.X.(*ast.Ident); ok {
 			if importPath := imports[ident.Name]; importPath != "" {
+				return exprToString(h), h.Sel.Name, importPath
+			}
+			if importPath := bindings[ident.Name]; importPath != "" {
 				return exprToString(h), h.Sel.Name, importPath
 			}
 		}

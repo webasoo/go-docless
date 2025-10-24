@@ -67,6 +67,7 @@ func runGenerate(args []string) error {
 	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	output := fs.String("o", "", "output file (default <module-root>/openapi.json)")
+	root := fs.String("root", "", "workspace root to scan (defaults to current module)")
 	var routes stringSliceFlag
 	var skips stringSliceFlag
 	fs.Var(&routes, "route", "additional directory to scan for routes (repeatable)")
@@ -89,6 +90,9 @@ func runGenerate(args []string) error {
 	cfg := core.ProjectConfig{
 		RoutePaths:   routes,
 		SkipPrefixes: skips,
+	}
+	if strings.TrimSpace(*root) != "" {
+		cfg.WorkspaceRoot = strings.TrimSpace(*root)
 	}
 	if strings.TrimSpace(*output) != "" {
 		cfg.OutputPath = strings.TrimSpace(*output)
