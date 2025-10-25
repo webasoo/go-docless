@@ -18,6 +18,7 @@ packages so you only import what you need.
 | Redoc UI | `github.com/webasoo/go-docless/redoc` | Embedded Redoc viewer served via `net/http` |
 | Scalar UI | `github.com/webasoo/go-docless/scalar` | Embedded Scalar API Reference served via `net/http` |
 | Fiber adapter | `github.com/webasoo/go-docless/fiber-swagger` | Wraps Swagger handler for Fiber apps; auto-loads `openapi.json` |
+| Fiber Scalar adapter | `github.com/webasoo/go-docless/fiber-scalar` | Mounts Scalar UI on Fiber apps |
 | Chi adapter | `github.com/webasoo/go-docless/chi-swagger` | Mounts Swagger UI on Chi routers |
 | Gin adapter | `github.com/webasoo/go-docless/gin-swagger` | Mounts Swagger UI on Gin routers |
 
@@ -89,6 +90,9 @@ app := fiber.New()
 if err := fiberswagger.Register(app); err != nil {
     log.Fatal(err)
 }
+if err := fiberscalar.Register(app); err != nil {
+    log.Fatal(err)
+}
 app.Listen(":8080")
 ```
 
@@ -106,8 +110,8 @@ if err := ginswagger.RegisterFile(router, "openapi.json"); err != nil {
 
 The `examples/` directory contains runnable samples that demonstrate:
 
-- `examples/http` – standard library server that serves Swagger + Redoc (Scalar ready)
-- `examples/fiber` – Fiber server wired to the adapter
+- `examples/http` – standard library server that serves Swagger + Redoc + Scalar
+- `examples/fiber` – Fiber server with Swagger + Scalar adapters
 
 Run them after generating docs:
 
